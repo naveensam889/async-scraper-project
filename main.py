@@ -13,6 +13,12 @@ from trafilatura import extract
 import psycopg
 from pgvector.psycopg import register_vector_async
 from typing import Any
+from sentence_transformers import SentenceTransformer
+import torch
+import numpy as np
+import numpy.typing as npt
+
+model = SentenceTransformer("BAAI/bge-small-en-v1.5")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -61,18 +67,25 @@ class DatabaseSettings(BaseSettings):
 
 db_config = DatabaseSettings()
 
-SQL_CREATE_TABLE = """
+SQL_SOURCES_TABLE = """
+CREATE TABLE IF NOT EXISTS sources (
+    id bigserial PRIMARY KEY,
+    title TEXT NOT NULL,
+    source TEXT NOT NULL UNIQUE,
+    hostname TEXT,
+    date TEXT
+    )
+"""
+
+SQL_CHUNKS_TABLE = """
 CREATE TABLE IF NOT EXISTS chunks (
     id bigserial PRIMARY KEY,
-    title TEXT NOT NULL DEFAULT 'Untitled',
+    source_id BIGINT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
     text TEXT NOT NULL,
-    source TEXT NOT NULL, 
-    hostname TEXT,
-    date TEXT,
     chunk_index INTEGER NOT NULL,
     token_count INTEGER NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uq_source_chunk UNIQUE (source, chunk_index)
+    embedding vector(384),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
 """
 
@@ -169,7 +182,7 @@ async def site_checker(
     return client, valid_links
 
 
-async def web_page_retreiver(
+async def web_page_retriever(
     client: httpx.AsyncClient, valid_links: list[str]
 ) -> list[dict]:
     """Downloads permitted webpages and extracts clean text metadata using Trafilatura."""
@@ -258,30 +271,67 @@ def chunking(
         
     return rows, chunked_count
 
+def embedding(text: list[str], batch_size) -> npt.NDArray[np.float32]:
+    with torch.inference_mode():
+        return model.encode(text, batch_size = batch_size)
 
-async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem]) -> None:
+async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], batch_size = 16) -> None:
     if not rows:
         return
 
-    tuple_list = []
-    for row in rows:
-        tuple_list.append((row.title, 
-        row.text, 
-        str(row.source), 
-        row.hostname, 
-        row.date, 
-        row.chunk_index, 
-        row.token_count))
+    texts = [row.text for row in rows]
+    vectors = embedding(texts, batch_size)
 
+    unique_sources = {}
+    for row in rows:
+        url_str = str(row.source)
+        if url_str not in unique_sources:
+            unique_sources[url_str] = (row.title, url_str, row.hostname, row.date)
+
+    url_to_source_id = {}
     async with conn.transaction(), conn.cursor() as cur:
-         await cur.executemany(
-            """
-            INSERT INTO chunks (title, text, source, hostname, date, chunk_index, token_count)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (source, chunk_index) DO NOTHING;
-            """,
-            tuple_list,
+        for url_str, src_tuple in unique_sources.items():
+            await cur.execute(
+                """
+                INSERT INTO sources (title, source, hostname, date)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (source) DO UPDATE
+                    SET title = EXCLUDED.title 
+                RETURNING id;
+                """,
+                src_tuple,
+            )
+            fetched = await cur.fetchone()
+            if fetched:
+                url_to_source_id[url_str] = fetched[0]
+
+        chunk_list = [
+        ( 
+            url_to_source_id[str(row.source)],
+            row.text, 
+            row.chunk_index, 
+            row.token_count,
+            vector,
         )
+        for row, vector in zip(rows, vectors, strict=True)
+        if str(row.source) in url_to_source_id
+    ]
+
+        unique_source_ids = set(url_to_source_id.values())
+        if unique_source_ids:
+            await cur.execute(
+                "DELETE FROM chunks WHERE source_id = ANY(%s);",
+                (list(unique_source_ids),),
+            )
+
+        await cur.executemany(
+            """
+            INSERT INTO chunks (source_id, text, chunk_index, token_count, embedding)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            chunk_list,
+        )
+
 
 async def main() -> None:
     try:
@@ -299,10 +349,14 @@ async def main() -> None:
             logger.warning("No valid links to crawl. Exiting pipeline.")
             return
 
-        content = await web_page_retreiver(same_client, valid_links)
+        content = await web_page_retriever(same_client, valid_links)
 
     logger.info("Running Pydantic validation on extracted content...")
     validated = validator(content)
+
+    if not validated:
+        logger.warning("No valid documents after schema validation. Exiting pipeline.")
+        return
 
     async with await psycopg.AsyncConnection.connect(
         **db_config.model_dump(include={"host", "dbname", "user", "password", "port"}),
@@ -311,14 +365,20 @@ async def main() -> None:
 
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-            await cur.execute(SQL_CREATE_TABLE)
+            await cur.execute(SQL_SOURCES_TABLE)
+            await cur.execute(SQL_CHUNKS_TABLE)
             await cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_chunks_source 
-            ON chunks (source);
+            CREATE INDEX IF NOT EXISTS idx_chunks_source_id
+            ON chunks (source_id);
             """)
             await cur.execute("""
-            CREATE INDEX IF NOT EXISTS idx_chunks_hostname 
-            ON CHUNKS (hostname);
+            CREATE INDEX IF NOT EXISTS idx_sources_hostname
+            ON sources (hostname);
+            """)
+            await cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_chunks_embedding_hnsw
+            ON chunks
+            USING hnsw (embedding vector_cosine_ops);
             """)
 
         logger.info("Chunking validated documents...")
@@ -352,3 +412,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
