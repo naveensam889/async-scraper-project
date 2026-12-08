@@ -64,9 +64,6 @@ class DatabaseSettings(BaseSettings):
         extra="ignore"
         )
 
-
-db_config = DatabaseSettings()
-
 SQL_SOURCES_TABLE = """
 CREATE TABLE IF NOT EXISTS sources (
     id bigserial PRIMARY KEY,
@@ -271,6 +268,9 @@ def chunking(
         
     return rows, chunked_count
 
+def get_db_config() -> DatabaseSettings:
+    return DatabaseSettings()
+
 def embedding(text: list[str], batch_size) -> npt.NDArray[np.float32]:
     with torch.inference_mode():
         return model.encode(text, batch_size = batch_size)
@@ -280,7 +280,7 @@ async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], b
         return
 
     texts = [row.text for row in rows]
-    vectors = embedding(texts, batch_size)
+    vectors = await asyncio.to_thread(embedding, texts, batch_size)
 
     unique_sources = {}
     for row in rows:
@@ -358,6 +358,7 @@ async def main() -> None:
         logger.warning("No valid documents after schema validation. Exiting pipeline.")
         return
 
+    db_config = get_db_config()
     async with await psycopg.AsyncConnection.connect(
         **db_config.model_dump(include={"host", "dbname", "user", "password", "port"}),
     ) as conn:

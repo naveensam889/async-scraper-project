@@ -1,47 +1,56 @@
-# Async RAG Scraper & Extraction Pipeline
+# Async RAG Ingestion Pipeline
 
-A portfolio-grade, asynchronous web crawler and text processing pipeline engineered specifically for Retrieval-Augmented Generation (RAG) applications. This tool bridges the gap between raw web scraping and LLM ingestion by prioritizing ethical crawling, noise-free text extraction, strict schema validation, and token-aware chunking.
-
----
-
-## 🚀 Key Features
-
-1. **Ethical & Polite Crawling**
-   * Asynchronous HTTP requests powered by `httpx` with redirect management.
-   * Dynamic `robots.txt` parsing using `Protego` to respect site policies.
-   * Built-in exponential backoff retry logic to handle HTTP 429 (Rate Limit) responses gracefully.
-2. **Noise Removal & Extraction**
-   * Leverages `Trafilatura` to strip out navigation bars, footers, and boilerplate advertisements, extracting clean body text and metadata.
-3. **Strict Guard Validation**
-   * Enforces data integrity using `Pydantic` models to filter out malformed pages, empty texts, or broken URLs before downstream processing.
-4. **Token-Aware Chunking & Concurrency**
-   * Implements `tiktoken` (`cl100k_base`) alongside LangChain's `RecursiveCharacterTextSplitter` to chunk documents precisely by token lengths rather than arbitrary character counts.
-   * Concurrency management via `asyncio.Semaphore` and `asyncio.gather` for high-throughput multi-domain scraping.
-5. **Observability & Metrics**
-   * Enterprise-grade structured logging (`logging` module).
-   * Automatically compiles pipeline statistics and exports a local `chunk_stats.json` summary report.
+An asynchronous pipeline that crawls web pages, cleans and validates extracted text, chunks it by token count, generates embeddings, and stores the results in PostgreSQL with `pgvector` for Retrieval-Augmented Generation (RAG).
 
 ---
 
-## 🛠️ Tech Stack
+## What It Does
 
-* **Language:** Python 3.10+
-* **Package Manager:** `uv`
-* **Networking:** `httpx`
-* **Compliance:** `Protego`
-* **Extraction:** `Trafilatura`
-* **Validation:** `Pydantic`
-* **Chunking:** `tiktoken`, `langchain-text-splitters`
+1. **Crawls pages politely:** Fetches URLs asynchronously with `httpx`, checks `robots.txt` rules with `Protego`, caps concurrent requests using `asyncio.Semaphore`, and backs off on HTTP `429` responses.
+2. **Extracts and validates content:** Pulls main article text and metadata with `Trafilatura`, then validates links, documents, and chunks with `Pydantic` models. Loads database settings from `.env` using `pydantic-settings` (`DB_*` variables).
+3. **Chunks by token count:** Splits text with LangChain's `RecursiveCharacterTextSplitter` and `tiktoken` (`cl100k_base`), defaulting to 500-token chunks with a 50-token overlap.
+4. **Embeds and saves to `pgvector`:** Encodes chunks into 384-dimensional vectors using `SentenceTransformer` (`BAAI/bge-small-en-v1.5`) inside `asyncio.to_thread` with `torch.inference_mode()`. Writes `sources` and `chunks` to PostgreSQL via `psycopg` and `pgvector`, replacing prior chunks for re-ingested sources and indexing embeddings with HNSW (`vector_cosine_ops`).
+5. **Logs progress and saves stats:** Prints structured logs during the run and writes a per-URL chunk summary to `chunk_stats.json`.
 
 ---
 
-## 📂 Project Structure
+## Tech Stack
+
+- **Python 3.10+** managed with **`uv`**
+- **HTTP & parsing:** `httpx`, `Protego`, `Trafilatura`
+- **Schemas & config:** `Pydantic`, `pydantic-settings`
+- **Chunking:** `tiktoken`, `langchain-text-splitters`
+- **Embeddings & storage:** `sentence-transformers`, `torch`, `numpy`, `psycopg`, `pgvector`, PostgreSQL
+
+---
+
+## Getting Started
+
+1. Start PostgreSQL with `pgvector` installed.
+2. Add your database settings to a `.env` file:
+
+   ```env
+   DB_HOST=localhost
+   DB_PORT=5432
+   DB_DBNAME=your_database
+   DB_USER=your_username
+   DB_PASSWORD=your_password
+   ```
+
+3. Run the pipeline:
+
+   ```bash
+   uv run python main.py
+   ```
+
+---
+
+## Project Layout
 
 ```text
 async-scraper-project/
-├── src/
-│   └── async_scraper_project/
-│       └── main.py          # Core asynchronous pipeline orchestrator
-├── pyproject.toml           # Dependency configuration
-├── chunk_stats.json         # Generated pipeline metrics output
+├── main.py              # End-to-end async crawl, chunk, embed, and pgvector upsert script
+├── pyproject.toml       # Project dependencies and metadata
+├── chunk_stats.json     # Generated per-URL chunk counts (created on run)
 └── README.md
+```
