@@ -4,7 +4,6 @@ import logging
 import sys
 from urllib.parse import urlsplit
 import httpx
-import tiktoken
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,9 +11,8 @@ from protego import Protego
 from trafilatura import extract
 import psycopg
 from pgvector.psycopg import register_vector_async
-from typing import Any
+from typing import Any, cast
 from sentence_transformers import SentenceTransformer
-import torch
 import numpy as np
 import numpy.typing as npt
 
@@ -111,7 +109,7 @@ def get_header(url: str) -> dict[str, str]:
 async def fetch_data(
     client: httpx.AsyncClient,
     url: str,
-    headers: dict,
+    headers: dict[str, str],
     semaphore: asyncio.Semaphore,
     retries: int = 3,
 ) -> httpx.Response | None:
@@ -178,37 +176,51 @@ async def site_checker(
 
     return client, valid_links
 
+def _extract_single_page(html: str, fallback_url: str) -> dict[str, Any] | None:
+    extracted_json = extract(html, output_format="json", with_metadata=True)
+    if not extracted_json:
+        return None
+    data: dict[str, Any] = json.loads(extracted_json)
+    if not data.get("source"):
+        data["source"] = fallback_url
+    if not data.get("hostname"):
+        data["hostname"] = urlsplit(str(data["source"])).hostname
+    return data
 
 async def web_page_retriever(
     client: httpx.AsyncClient, valid_links: list[str]
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Downloads permitted webpages and extracts clean text metadata using Trafilatura."""
     semaphore = asyncio.Semaphore(LIMIT)
     tasks = [fetch_data(client, url, get_header(url), semaphore) for url in valid_links]
 
     responses = await asyncio.gather(*tasks, return_exceptions=True)
-    extracted_contents = []
+    extract_tasks = []
 
     for site in responses:
         if isinstance(site, Exception) or site is None or site.status_code != 200:
             continue
+        extract_tasks.append(
+            asyncio.to_thread(_extract_single_page, site.text, str(site.url))
+        )
 
-        try:
-            extracted_json = extract(
-                site.text, output_format="json", with_metadata=True
-            )
-            if extracted_json:
-                data = json.loads(extracted_json)
-                if not data.get("source"):
-                    data["source"] = str(site.url)
-                extracted_contents.append(data)
-        except (json.JSONDecodeError, Exception) as e:
-            logger.error(f"Error extracting content from webpage: {e}")
+    if not extract_tasks:
+        return []
+
+    results = await asyncio.gather(*extract_tasks, return_exceptions=True)
+    extracted_contents: list[dict[str, Any]] = []
+
+    for item in results:
+        if isinstance(item, Exception):
+            logger.error(f"Error extracting content from webpage: {item}")
+            continue
+        if item is not None:
+            extracted_contents.append(item)
 
     return extracted_contents
 
 
-def validator(content: list[dict]) -> list[Structure]:
+def validator(content: list[dict[str, Any]]) -> list[Structure]:
     """Validates raw dictionaries against the Pydantic Structure model."""
     validated_links = []
     if content and isinstance(content, list):
@@ -224,20 +236,19 @@ def validator(content: list[dict]) -> list[Structure]:
 
     return validated_links
 
-
 def chunking(
-    validated_sites: list[Structure], chunk_size: int = 500, chunk_overlap: int = 50
+    validated_sites: list[Structure], chunk_size: int = 400, chunk_overlap: int = 50
 ) -> tuple[list[ChunkItem], dict[str, list[str]]]:
     """Chunks validated text using token lengths and maps them by source URL."""
-    tokeniser = tiktoken.get_encoding("cl100k_base")
+    tokeniser = model.tokenizer
 
-    def token_length_function(text: str) -> int:
-        return len(tokeniser.encode(text))
+    def count_tokens(text: str) -> int:
+        return len(tokeniser.encode(text, add_special_tokens=False))
 
     text_splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
-        length_function=token_length_function,
+        length_function=count_tokens,
         is_separator_regex=False,
     )  
 
@@ -256,7 +267,8 @@ def chunking(
                     hostname=info.hostname, 
                     date=info.date, 
                     chunk_index=index, 
-                    token_count=token_length_function(indiv_chunk))
+                    token_count=count_tokens(indiv_chunk),
+                )
             except (ValidationError) as e:
                 logger.critical(f"Chunking row validation error: {e}")
                 continue
@@ -271,11 +283,13 @@ def chunking(
 def get_db_config() -> DatabaseSettings:
     return DatabaseSettings()
 
-def embedding(text: list[str], batch_size) -> npt.NDArray[np.float32]:
-    with torch.inference_mode():
-        return model.encode(text, batch_size = batch_size)
+def embedding(text: list[str], batch_size: int) -> npt.NDArray[np.float32]:
+    return cast(
+        npt.NDArray[np.float32],
+        model.encode(text, batch_size=batch_size, normalize_embeddings=True),
+    )
 
-async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], batch_size = 16) -> None:
+async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], batch_size: int = 16) -> None:
     if not rows:
         return
 
@@ -296,7 +310,9 @@ async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], b
                 INSERT INTO sources (title, source, hostname, date)
                 VALUES (%s, %s, %s, %s)
                 ON CONFLICT (source) DO UPDATE
-                    SET title = EXCLUDED.title 
+                    SET title = EXCLUDED.title,
+                        hostname = COALESCE(EXCLUDED.hostname, sources.hostname),
+                        date = COALESCE(EXCLUDED.date, sources.date)
                 RETURNING id;
                 """,
                 src_tuple,
@@ -332,6 +348,9 @@ async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], b
             chunk_list,
         )
 
+def write_chunk_stats(path: str, summary: dict[str, int]) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=4)
 
 async def main() -> None:
     try:
@@ -362,7 +381,6 @@ async def main() -> None:
     async with await psycopg.AsyncConnection.connect(
         **db_config.model_dump(include={"host", "dbname", "user", "password", "port"}),
     ) as conn:
-        await register_vector_async(conn)
 
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
@@ -381,6 +399,8 @@ async def main() -> None:
             ON chunks
             USING hnsw (embedding vector_cosine_ops);
             """)
+
+        await register_vector_async(conn)
 
         logger.info("Chunking validated documents...")
 
@@ -403,8 +423,8 @@ async def main() -> None:
     logger.info(f"Grand Total Chunks Across All Sites: {total_all_chunks}")
 
     output_filename = "chunk_stats.json"
-    with open(output_filename, "w", encoding="utf-8") as f:
-        json.dump(chunk_summary, f, indent=4)
+
+    await asyncio.to_thread(write_chunk_stats, output_filename, chunk_summary)
 
     logger.info(
         f"Successfully saved chunk statistics to local file: '{output_filename}'"
