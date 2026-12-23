@@ -10,3 +10,4 @@ wheels/
 .venv
 
 chunk_stats.json.env
+.env
