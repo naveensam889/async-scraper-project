@@ -2,19 +2,20 @@ import asyncio
 import json
 import logging
 import sys
-from urllib.parse import urlsplit
-import httpx
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pydantic import BaseModel, Field, HttpUrl, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from protego import Protego
-from trafilatura import extract
-import psycopg
-from pgvector.psycopg import register_vector_async
 from typing import Any, cast
-from sentence_transformers import SentenceTransformer
+from urllib.parse import urlsplit
+
+import httpx
 import numpy as np
 import numpy.typing as npt
+import psycopg
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pgvector.psycopg import register_vector_async
+from protego import Protego
+from pydantic import BaseModel, Field, HttpUrl, ValidationError
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sentence_transformers import SentenceTransformer
+from trafilatura import extract
 
 model = SentenceTransformer("BAAI/bge-small-en-v1.5")
 
@@ -31,18 +32,25 @@ class ValidLink(BaseModel):
 
 class Structure(BaseModel):
     text: str = Field(
-        ..., min_length=1, description="Extracted clean text from the source")
+        ..., min_length=1, description="Extracted clean text from the source"
+    )
     title: str = Field(default="Untitled", description="Title of the source")
     source: HttpUrl = Field(..., description="The canonical URL of the text")
     date: str | None = Field(default=None, description="Date article was posted")
-    hostname: str | None = Field(default=None, description="The base domain of a website")
+    hostname: str | None = Field(
+        default=None, description="The base domain of a website"
+    )
 
 
 class ChunkItem(BaseModel):
     title: str | None = Field(default="Untitled", description="Title of the source")
-    text: str = Field(..., min_length=1, description="Extracted clean text from the source")
+    text: str = Field(
+        ..., min_length=1, description="Extracted clean text from the source"
+    )
     source: HttpUrl = Field(..., description="The canonical URL of the text")
-    hostname: str | None = Field(default=None, description="The base domain of a website")
+    hostname: str | None = Field(
+        default=None, description="The base domain of a website"
+    )
     date: str | None = Field(default=None, description="Date article was posted")
     chunk_index: int = Field(..., description="Index of the chunk")
     token_count: int = Field(..., description="Token count of the index")
@@ -56,11 +64,9 @@ class DatabaseSettings(BaseSettings):
     password: str
 
     model_config = SettingsConfigDict(
-        env_file=".env", 
-        env_file_encoding="utf-8",
-        env_prefix="DB_", 
-        extra="ignore"
-        )
+        env_file=".env", env_file_encoding="utf-8", env_prefix="DB_", extra="ignore"
+    )
+
 
 SQL_SOURCES_TABLE = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -106,6 +112,7 @@ def get_header(url: str) -> dict[str, str]:
         )
     }
 
+
 async def fetch_data(
     client: httpx.AsyncClient,
     url: str,
@@ -150,8 +157,8 @@ async def site_checker(
     responses = await asyncio.gather(*tasks, return_exceptions=True)
     valid_links = []
 
-    for robots_url, item in zip(domain_roots, responses):
-        if isinstance(item, Exception) or item is None or item.status_code != 200:
+    for robots_url, item in zip(domain_roots, responses, strict=True):
+        if isinstance(item, BaseException) or item is None or item.status_code != 200:
             logger.warning(f"Skipping robots.txt retrieval for {robots_url}")
             continue
 
@@ -171,10 +178,11 @@ async def site_checker(
                     valid_links.append(link)
                 else:
                     logger.info(f"Blocked by robots.txt: {link}")
-        except Exception as e:
+        except (ValueError, TypeError, AttributeError) as e:
             logger.error(f"Error parsing robots.txt for {robots_url}: {e}")
 
     return client, valid_links
+
 
 def _extract_single_page(html: str, fallback_url: str) -> dict[str, Any] | None:
     extracted_json = extract(html, output_format="json", with_metadata=True)
@@ -187,6 +195,7 @@ def _extract_single_page(html: str, fallback_url: str) -> dict[str, Any] | None:
         data["hostname"] = urlsplit(str(data["source"])).hostname
     return data
 
+
 async def web_page_retriever(
     client: httpx.AsyncClient, valid_links: list[str]
 ) -> list[dict[str, Any]]:
@@ -198,7 +207,7 @@ async def web_page_retriever(
     extract_tasks = []
 
     for site in responses:
-        if isinstance(site, Exception) or site is None or site.status_code != 200:
+        if isinstance(site, BaseException) or site is None or site.status_code != 200:
             continue
         extract_tasks.append(
             asyncio.to_thread(_extract_single_page, site.text, str(site.url))
@@ -211,7 +220,7 @@ async def web_page_retriever(
     extracted_contents: list[dict[str, Any]] = []
 
     for item in results:
-        if isinstance(item, Exception):
+        if isinstance(item, BaseException):
             logger.error(f"Error extracting content from webpage: {item}")
             continue
         if item is not None:
@@ -236,6 +245,7 @@ def validator(content: list[dict[str, Any]]) -> list[Structure]:
 
     return validated_links
 
+
 def chunking(
     validated_sites: list[Structure], chunk_size: int = 400, chunk_overlap: int = 50
 ) -> tuple[list[ChunkItem], dict[str, list[str]]]:
@@ -250,7 +260,7 @@ def chunking(
         chunk_overlap=chunk_overlap,
         length_function=count_tokens,
         is_separator_regex=False,
-    )  
+    )
 
     rows = []
     chunked_count = {}
@@ -261,27 +271,26 @@ def chunking(
         for index, indiv_chunk in enumerate(chunks):
             try:
                 row = ChunkItem(
-                    title=info.title, 
-                    text=indiv_chunk, 
-                    source=info.source, 
-                    hostname=info.hostname, 
-                    date=info.date, 
-                    chunk_index=index, 
+                    title=info.title,
+                    text=indiv_chunk,
+                    source=info.source,
+                    hostname=info.hostname,
+                    date=info.date,
+                    chunk_index=index,
                     token_count=count_tokens(indiv_chunk),
                 )
-            except (ValidationError) as e:
+            except ValidationError as e:
                 logger.critical(f"Chunking row validation error: {e}")
-                continue
-            except Exception as e:
-                logger.critical(f"Error occurred during chunking {e}")
                 continue
 
             rows.append(row)
-        
+
     return rows, chunked_count
+
 
 def get_db_config() -> DatabaseSettings:
     return DatabaseSettings()
+
 
 def embedding(text: list[str], batch_size: int) -> npt.NDArray[np.float32]:
     return cast(
@@ -289,7 +298,10 @@ def embedding(text: list[str], batch_size: int) -> npt.NDArray[np.float32]:
         model.encode(text, batch_size=batch_size, normalize_embeddings=True),
     )
 
-async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], batch_size: int = 16) -> None:
+
+async def seed_data(
+    conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], batch_size: int = 16
+) -> None:
     if not rows:
         return
 
@@ -322,16 +334,16 @@ async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], b
                 url_to_source_id[url_str] = fetched[0]
 
         chunk_list = [
-        ( 
-            url_to_source_id[str(row.source)],
-            row.text, 
-            row.chunk_index, 
-            row.token_count,
-            vector,
-        )
-        for row, vector in zip(rows, vectors, strict=True)
-        if str(row.source) in url_to_source_id
-    ]
+            (
+                url_to_source_id[str(row.source)],
+                row.text,
+                row.chunk_index,
+                row.token_count,
+                vector,
+            )
+            for row, vector in zip(rows, vectors, strict=True)
+            if str(row.source) in url_to_source_id
+        ]
 
         unique_source_ids = set(url_to_source_id.values())
         if unique_source_ids:
@@ -348,9 +360,11 @@ async def seed_data(conn: psycopg.AsyncConnection[Any], rows: list[ChunkItem], b
             chunk_list,
         )
 
+
 def write_chunk_stats(path: str, summary: dict[str, int]) -> None:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=4)
+
 
 async def main() -> None:
     try:
@@ -381,7 +395,6 @@ async def main() -> None:
     async with await psycopg.AsyncConnection.connect(
         **db_config.model_dump(include={"host", "dbname", "user", "password", "port"}),
     ) as conn:
-
         async with conn.transaction(), conn.cursor() as cur:
             await cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
             await cur.execute(SQL_SOURCES_TABLE)
@@ -433,4 +446,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
