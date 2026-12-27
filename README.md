@@ -1,56 +1,44 @@
 # Async RAG Ingestion Pipeline
 
-An asynchronous pipeline that crawls web pages, cleans and validates extracted text, chunks it by token count, generates embeddings, and stores the results in PostgreSQL with `pgvector` for Retrieval-Augmented Generation (RAG).
-
----
+An asynchronous Python pipeline that crawls web pages, extracts and validates text, chunks it for retrieval, generates embeddings, and stores the results in PostgreSQL with `pgvector` for RAG workflows.
 
 ## What It Does
 
-1. **Crawls pages politely:** Fetches URLs asynchronously with `httpx`, checks `robots.txt` rules with `Protego`, caps concurrent requests using `asyncio.Semaphore`, and backs off on HTTP `429` responses.
-2. **Extracts and validates content:** Pulls main article text and metadata with `Trafilatura`, then validates links, documents, and chunks with `Pydantic` models. Loads database settings from `.env` using `pydantic-settings` (`DB_*` variables).
-3. **Chunks by token count:** Splits text with LangChain's `RecursiveCharacterTextSplitter` and `tiktoken` (`cl100k_base`), defaulting to 500-token chunks with a 50-token overlap.
-4. **Embeds and saves to `pgvector`:** Encodes chunks into 384-dimensional vectors using `SentenceTransformer` (`BAAI/bge-small-en-v1.5`) inside `asyncio.to_thread` with `torch.inference_mode()`. Writes `sources` and `chunks` to PostgreSQL via `psycopg` and `pgvector`, replacing prior chunks for re-ingested sources and indexing embeddings with HNSW (`vector_cosine_ops`).
-5. **Logs progress and saves stats:** Prints structured logs during the run and writes a per-URL chunk summary to `chunk_stats.json`.
-
----
+- **Polite async crawling:** Fetches pages with `httpx`, checks `robots.txt` rules using `Protego`, bounds concurrency with `asyncio.Semaphore`, and handles rate limits/errors safely.
+- **Extraction & validation:** Extracts main article text and metadata via `Trafilatura`, validates schemas with `Pydantic`, and loads runtime configuration from `.env` using `pydantic-settings` (`DB_*` variables).
+- **Token-aware chunking:** Splits extracted documents into overlapping chunks (configured for retrieval sizing, typically around 500 tokens with overlap—verify exact defaults in `chunking.py`).
+- **Embeddings & `pgvector` storage:** Encodes chunks off the event loop (`asyncio.to_thread`) and writes sources and vectors to PostgreSQL using `psycopg` and `pgvector` (verify the exact embedding model and index settings in `storage.py`).
+- **Run reporting:** Logs progress during execution and writes per-URL chunk summaries to `chunk_stats.json`.
 
 ## Tech Stack
 
-- **Python 3.10+** managed with **`uv`**
-- **HTTP & parsing:** `httpx`, `Protego`, `Trafilatura`
-- **Schemas & config:** `Pydantic`, `pydantic-settings`
-- **Chunking:** `tiktoken`, `langchain-text-splitters`
-- **Embeddings & storage:** `sentence-transformers`, `torch`, `numpy`, `psycopg`, `pgvector`, PostgreSQL
-
----
-
-## Getting Started
-
-1. Start PostgreSQL with `pgvector` installed.
-2. Add your database settings to a `.env` file:
-
-   ```env
-   DB_HOST=localhost
-   DB_PORT=5432
-   DB_DBNAME=your_database
-   DB_USER=your_username
-   DB_PASSWORD=your_password
-   ```
-
-3. Run the pipeline:
-
-   ```bash
-   uv run python main.py
-   ```
-
----
+- **Runtime & tooling:** Python (WSL / Linux), `uv`, `ruff`, `mypy`, `pytest`
+- **Scraping & parsing:** `httpx`, `Protego`, `Trafilatura`
+- **Config & models:** `Pydantic`, `pydantic-settings`
+- **Chunking & embeddings:** `tiktoken` / `langchain-text-splitters`, `sentence-transformers`, `torch`, `numpy`
+- **Database:** PostgreSQL, `psycopg`, `pgvector`
 
 ## Project Layout
 
 ```text
 async-scraper-project/
-├── main.py              # End-to-end async crawl, chunk, embed, and pgvector upsert script
-├── pyproject.toml       # Project dependencies and metadata
-├── chunk_stats.json     # Generated per-URL chunk counts (created on run)
+├── .github/workflows/          # CI checks (lint, types, tests)
+├── docs/                       # Additional project documentation
+├── evals/                      # Evaluation scripts and checks
+├── infra/                      # Infrastructure / environment configs
+├── src/async_scraper_project/
+│   ├── __init__.py
+│   ├── chunking.py             # Text splitting logic
+│   ├── config.py               # Settings & Pydantic config models
+│   ├── models.py               # Data schemas
+│   ├── pipeline.py             # Orchestration & ingestion flow
+│   ├── scraper.py              # Async crawler & extraction helpers
+│   └── storage.py              # PostgreSQL / pgvector persistence
+├── tests/
+│   └── test_pipeline.py        # Pipeline unit/integration tests
+├── main.py                     # CLI / pipeline entrypoint
+├── research.md                 # Research notes and experiments
+├── pyproject.toml              # Dependencies and ruff/mypy/pytest config
+├── uv.lock                     # Locked dependency graph
+├── chunk_stats.json            # Generated per-URL chunk stats
 └── README.md
-```
