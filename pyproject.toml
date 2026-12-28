@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.scripts]
-async-scraper-project = "async_scraper_project:main"
+async-scraper-project = "async_scraper_project:cli_main"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
